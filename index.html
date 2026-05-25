@@ -3,7 +3,7 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>实验室预约系统 V3</title>
+<title>实验室预约系统 V3（最终版：Firestore 云端数据可显示）</title>
 <style>
 body{font-family:Arial,sans-serif;margin:0;background:#f5f7fb;color:#222}
 header{background:#0b5ed7;color:#fff;padding:16px;text-align:center}
@@ -129,8 +129,8 @@ function showNotice(msg, type='ok') {
   showNotice._t = setTimeout(() => n.style.display = 'none', 2500);
 }
 
-function setSyncState(text) {
-  el('syncState').textContent = text;
+function setSyncState(msg) {
+  el('syncState').textContent = msg;
 }
 
 function formatDateLocal(d) {
@@ -201,7 +201,6 @@ function scheduleFromIndex(arr, startIndex = 0) {
     }
     next[i].end = addDays(next[i].start, count - 1);
   }
-
   return sortBookings(next);
 }
 
@@ -232,14 +231,16 @@ function renderCalendar() {
   const first = new Date(y, m, 1);
   const last = new Date(y, m + 1, 0);
   const booked = bookedSet();
+  const firstDay = first.getDay();
+  const lastDay = last.getDate();
   let html = '<tr><th>日</th><th>一</th><th>二</th><th>三</th><th>四</th><th>五</th><th>六</th></tr><tr>';
-  for (let i = 0; i < first.getDay(); i++) html += '<td></td>';
-  for (let d = 1; d <= last.getDate(); d++) {
+  for (let i = 0; i < firstDay; i++) html += '<td></td>';
+  for (let d = 1; d <= lastDay; d++) {
     const date = new Date(y, m, d);
     const key = formatDateLocal(date);
     const bookedDay = booked.has(key);
     html += `<td class="${bookedDay ? 'booked' : ''}">${d}</td>`;
-    if (date.getDay() === 6 && d !== last.getDate()) html += '</tr><tr>';
+    if (date.getDay() === 6 && d !== lastDay) html += '</tr><tr>';
   }
   for (let i = last.getDay() + 1; i <= 6; i++) html += '<td></td>';
   html += '</tr>';
@@ -288,20 +289,23 @@ async function addBooking() {
   booking.start = last.start;
   booking.end = last.end;
 
-  if (cloudEnabled) {
+  let uploadSuccess = false;
+  if (window.cloudEnabled && typeof window.syncAdd === "function") {
     try {
-      const docId = await syncAdd(booking);
+      const docId = await window.syncAdd(booking);
       booking.id = docId;
+      uploadSuccess = true;
+      setSyncState("同步状态：已连接 Firestore（已上传）");
     } catch (e) {
       console.log(e);
-      showNotice('云端保存失败，已保留本地', 'err');
-      booking.id = booking.id || `local-${Date.now()}`;
+      setSyncState("同步状态：云端保存失败，已保留本地");
+      booking.id = booking.id || `local-${Date.now()}-${Math.random().toString(36).slice(-6)}`;
     }
   }
 
   saveLocal([...state, booking]);
   ['name', 'phone', 'org', 'count'].forEach(i => el(i).value = '');
-  showNotice('预约已保存');
+  showNotice("预约已保存");
 }
 
 async function del(i) {
@@ -310,14 +314,16 @@ async function del(i) {
   arr.splice(i, 1);
   arr = scheduleFromIndex(arr, Math.max(0, i));
   saveLocal(arr);
-  showNotice('记录已删除');
+  showNotice("记录已删除");
 
-  if (cloudEnabled && item?.id) {
+  if (window.cloudEnabled && item?.id && typeof window.syncDelete === "function") {
     try {
-      await syncDelete(item.id);
+      await window.syncDelete(item.id);
+      setSyncState("同步状态：已连接 Firestore（已删除）");
     } catch (e) {
       console.log(e);
-      showNotice('云端删除失败', 'err');
+      setSyncState("同步状态：云端删除失败，但已从本地移除");
+      showNotice("云端删除失败", "err");
     }
   }
 }
@@ -333,15 +339,17 @@ async function editDate(i) {
 
   const rescheduled = scheduleFromIndex(arr, i + 1);
   saveLocal(rescheduled);
-  showNotice('日期已更新，并已重新顺延后续预约');
+  showNotice("日期已更新，并已重新顺延后续预约");
 
-  if (cloudEnabled && arr[i]?.id) {
+  const updated = rescheduled.find(x => x.id === arr[i].id) || arr[i];
+  if (window.cloudEnabled && arr[i]?.id && typeof window.syncUpdate === "function") {
     try {
-      const updated = rescheduled.find(x => x.id === arr[i].id) || arr[i];
-      await syncUpdate(arr[i].id, updated);
+      await window.syncUpdate(arr[i].id, updated);
+      setSyncState("同步状态：已连接 Firestore（已更新）");
     } catch (e2) {
       console.log(e2);
-      showNotice('云端更新失败', 'err');
+      setSyncState("同步状态：云端更新失败，但本地已更新");
+      showNotice("云端更新失败", "err");
     }
   }
 }
@@ -381,11 +389,11 @@ function exportCSV() {
 
   const escapeCell = (v) => {
     const s = String(v ?? '');
-    if (/[",\n]/.test(s)) return `"${s.replace(/"/g, '""')}"`;
+    if (/[",\\\\n]/.test(s)) return `"${s.replace(/"/g, '""')}"`;
     return s;
   };
 
-  const csv = '\ufeff' + rows.map(row => row.map(escapeCell).join(',')).join('\r\n');
+  const csv = '\\ufeff' + rows.map(row => row.map(escapeCell).join(',')).join('\\r\\n');
   const blob = new Blob([csv], { type: 'text/csv;charset=utf-8;' });
   const url = URL.createObjectURL(blob);
   const a = document.createElement('a');
@@ -414,11 +422,18 @@ function exportExcel() {
   XLSX.writeFile(wb, `预约数据_${formatDateLocal(new Date())}.xlsx`);
 }
 
+// 优先用本地数据兜底，避免首次加载空白太久
 function boot() {
-  state = scheduleFromIndex(loadLocal(), 0);
+  const localData = loadLocal();
+  state = scheduleFromIndex(localData, 0);
   localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
   render();
   renderCalendar();
+
+  // 启动后自动尝试加载云端
+  if (typeof window.initCloud === "function") {
+    window.initCloud();
+  }
 }
 
 window.boot = boot;
@@ -455,75 +470,102 @@ const firebaseConfig = {
 
 const COLLECTION_NAME = 'appointments';
 
-function ensureUi(msg) {
+function ensureUi(msg, isError = false) {
   if (typeof setSyncState === 'function') setSyncState(msg);
+  if (isError && typeof showNotice === "function") {
+    showNotice(msg, "err");
+  }
 }
+
+let app = null;
+let db = null;
 
 try {
-  const app = initializeApp(firebaseConfig);
-  window.db = getFirestore(app);
+  app = initializeApp(firebaseConfig);
+  db = getFirestore(app);
   window.cloudEnabled = true;
-  ensureUi('同步状态：已连接 Firestore');
+  ensureUi("同步状态：已连接 Firestore（待加载数据）");
 } catch (e) {
   window.cloudEnabled = false;
-  ensureUi('同步状态：云端未启用，仅本地使用');
-  console.log('Firestore init failed', e);
+  ensureUi("同步状态：云端未启用，仅本地使用");
+  console.log("Firestore init failed", e);
 }
 
-async function loadCloud() {
-  if (!window.cloudEnabled) return [];
-  const snap = await getDocs(collection(window.db, COLLECTION_NAME));
-  const arr = [];
-  snap.forEach(d => arr.push({ id: d.id, ...d.data() }));
-  const sorted = arr.sort((a, b) => (a.start || '').localeCompare(b.start || '') || (a.end || '').localeCompare(b.end || ''));
-  state = scheduleFromIndex(sorted, 0);
-  localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
-  render();
-  renderCalendar();
-  return state;
-}
+window.db = db;
+window.cloudEnabled = !!app;
 
-async function syncAdd(booking) {
-  if (!window.cloudEnabled) return null;
-  const { id, ...payload } = booking;
-  const ref = await addDoc(collection(window.db, COLLECTION_NAME), payload);
-  ensureUi('同步状态：已连接 Firestore');
-  return ref.id;
-}
-
-async function syncDelete(id) {
-  if (!window.cloudEnabled || !id || String(id).startsWith('local-')) return;
-  await deleteDoc(doc(window.db, COLLECTION_NAME, id));
-  ensureUi('同步状态：已连接 Firestore');
-}
-
-async function syncUpdate(id, booking) {
-  if (!window.cloudEnabled || !id || String(id).startsWith('local-')) return;
-  const { id: omit, ...payload } = booking;
-  await setDoc(doc(window.db, COLLECTION_NAME, id), payload, { merge: true });
-  ensureUi('同步状态：已连接 Firestore');
-}
-
-window.syncAdd = syncAdd;
-window.syncDelete = syncDelete;
-window.syncUpdate = syncUpdate;
 window.initCloud = async function() {
+  if (!window.cloudEnabled) {
+    ensureUi("同步状态：云端未启用，仅本地使用");
+    return;
+  }
+
   try {
-    await loadCloud();
-    ensureUi('同步状态：已从 Firestore 拉取数据');
+    const snap = await getDocs(collection(db, COLLECTION_NAME));
+    const cloudArr = [];
+    snap.forEach(d => cloudArr.push({ id: d.id, ...d.data() }));
+
+    const localArr = JSON.parse(localStorage.getItem(STORAGE_KEY) || "[]")
+      .map((r, i) => normalizeBooking(r, i));
+
+    const merged = new Map();
+    for (const r of cloudArr) {
+      merged.set(r.id, { ...r, from: "cloud" });
+    }
+    for (const r of localArr) {
+      if (!r.id || String(r.id).startsWith("local-")) continue;
+      merged.set(r.id, { ...r, from: "local" });
+    }
+
+    const toPush = localArr.filter(r => !r.id || String(r.id).startsWith("local-"));
+    const pushed = [];
+    for (const r of toPush) {
+      const docRef = await addDoc(collection(db, COLLECTION_NAME), r);
+      const item = normalizeBooking({ id: docRef.id, ...r }, 0);
+      merged.set(docRef.id, { ...item, from: "pushed" });
+      pushed.push(item);
+    }
+
+    const result = Array.from(merged.values()).map((r, i) => normalizeBooking(r, i));
+    state = scheduleFromIndex(result, 0);
+    localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
+    render();
+    renderCalendar();
+    ensureUi("同步状态：已融合云端与本地数据（已上传本地未同步预约）");
   } catch (e) {
-    console.log('cloud load failed', e);
-    ensureUi('同步状态：云端加载失败，仅本地使用');
+    console.log("cloud init failed", e);
+    ensureUi("同步状态：云端加载失败，仅使用本地数据", true);
+    const localData = loadLocal();
+    state = scheduleFromIndex(localData, 0);
+    localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
+    render();
   }
 };
-window.loadCloud = loadCloud;
 
-if (typeof window.boot === 'function') {
-  window.boot();
-  if (typeof window.initCloud === 'function') {
-    window.initCloud();
+window.syncAdd = async function(booking) {
+  if (!window.cloudEnabled || typeof booking !== "object") return null;
+  const { id, ...payload } = booking;
+  const ref = await addDoc(collection(db, COLLECTION_NAME), payload);
+  return ref.id;
+};
+
+window.syncDelete = async function(id) {
+  if (!window.cloudEnabled || !id || String(id).startsWith('local-')) return;
+  await deleteDoc(doc(db, COLLECTION_NAME, id));
+};
+
+window.syncUpdate = async function(id, booking) {
+  if (!window.cloudEnabled || !id || String(id).startsWith('local-')) return;
+  const { id: omit, ...payload } = booking;
+  await setDoc(doc(db, COLLECTION_NAME, id), payload, { merge: true });
+};
+
+// 保证在模块加载后，再启动 boot
+window.addEventListener('DOMContentLoaded', () => {
+  if (typeof window.boot === 'function') {
+    window.boot();
   }
-}
+});
 </script>
 </body>
 </html>
