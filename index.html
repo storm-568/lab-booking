@@ -1,0 +1,529 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>实验室预约系统 V3</title>
+<style>
+body{font-family:Arial,sans-serif;margin:0;background:#f5f7fb;color:#222}
+header{background:#0b5ed7;color:#fff;padding:16px;text-align:center}
+.container{max-width:900px;margin:20px auto;padding:16px}
+.card{background:#fff;border-radius:12px;padding:18px;box-shadow:0 2px 10px rgba(0,0,0,.08);margin-bottom:18px}
+input,select,button{padding:10px;margin:6px 0;width:100%;box-sizing:border-box}
+button{background:#0b5ed7;color:white;border:none;border-radius:8px;cursor:pointer}
+button.secondary{background:#6c757d}
+button.danger{background:#dc3545}
+button.inline{width:auto;display:inline-block;margin-right:6px}
+table{width:100%;border-collapse:collapse}
+th,td{border-bottom:1px solid #ddd;padding:10px;text-align:left;vertical-align:top}
+.small{font-size:12px;color:#666}
+.admin{display:none}
+.calendar{width:100%;border-collapse:collapse;table-layout:fixed}
+.calendar th,.calendar td{border:1px solid #eee;padding:8px;text-align:center;height:42px}
+.calendar .booked{background:#dce9ff;font-weight:bold}
+.toolbar{display:flex;gap:8px;align-items:center;margin-bottom:10px;flex-wrap:wrap}
+.toolbar button{width:auto;padding:8px 12px}
+#monthLabel{font-weight:bold;flex:1;text-align:center}
+.notice{padding:10px 12px;border-radius:8px;margin:8px 0;display:none}
+.notice.ok{background:#e7f7ec;color:#146c2e}
+.notice.err{background:#fdecea;color:#b42318}
+.sync{font-size:12px;color:#666;margin-top:4px;white-space:pre-wrap}
+.adminBox{
+  display:flex;
+  gap:8px;
+  align-items:center;
+  flex-wrap:wrap;
+}
+.adminBox input{width:180px;flex:0 0 180px;margin:0}
+.adminBox button{width:auto;min-width:88px;margin:0}
+.adminState{font-size:12px;color:#666;flex:1;min-width:120px}
+.hiddenPhone{color:transparent;text-shadow:0 0 8px rgba(0,0,0,.35);user-select:none}
+.exportTools{display:flex;gap:8px;flex-wrap:wrap}
+.exportTools button{width:auto}
+</style>
+</head>
+<body>
+<header><h2>稀有气体同位素实验室预约系统</h2></header>
+<div class="container">
+  <div id="notice" class="notice"></div>
+
+  <div class="card">
+    <h3>新建预约</h3>
+    <input id="name" placeholder="姓名">
+    <input id="phone" placeholder="电话">
+    <input id="org" placeholder="单位名称">
+    <input id="count" type="number" min="1" placeholder="样品数量">
+    <select id="project">
+      <option>氦同位素分析</option>
+      <option>氦、氖同位素分析</option>
+      <option>氦、氖、氩同位素分析</option>
+      <option>氦、氖、氩、氪、氙同位素分析</option>
+    </select>
+    <div class="small">分析日期自动排期（下一单 = 上一单结束日期 + 1 天；排期天数 = 样品个数）</div>
+    <button onclick="addBooking()">提交预约</button>
+    <div id="syncState" class="sync">同步状态：未连接云端，仅本地使用</div>
+  </div>
+
+  <div class="card">
+    <h3>管理员</h3>
+    <div class="adminBox">
+      <input id="pwd" type="password" placeholder="管理员密码">
+      <button id="loginBtn" onclick="login()">登录</button>
+      <button id="logoutBtn" class="secondary" onclick="logout()" style="display:none;">退出登录</button>
+      <div id="mode" class="adminState">普通模式</div>
+    </div>
+  </div>
+
+  <div class="card">
+    <h3>排期日历</h3>
+    <div class="toolbar">
+      <button class="secondary inline" onclick="changeMonth(-1)">◀</button>
+      <div id="monthLabel"></div>
+      <button class="secondary inline" onclick="changeMonth(1)">▶</button>
+    </div>
+    <table id="calendarTable" class="calendar"></table>
+    <div class="small">蓝色日期表示已有预约排期</div>
+  </div>
+
+  <div class="card">
+    <h3>预约列表</h3>
+    <div class="toolbar" style="margin-bottom:12px;">
+      <div class="exportTools" id="exportTools" style="display:none;">
+        <button class="secondary" onclick="exportCSV()">导出 CSV</button>
+        <button class="secondary" onclick="exportExcel()">导出 Excel</button>
+      </div>
+    </div>
+    <table>
+      <thead>
+        <tr>
+          <th>姓名</th><th>电话</th><th>单位</th><th>样品数</th><th>分析项目</th><th>开始日期</th><th>结束日期</th><th class="admin">操作</th>
+        </tr>
+      </thead>
+      <tbody id="rows"></tbody>
+    </table>
+  </div>
+</div>
+
+<script src="https://cdn.sheetjs.com/xlsx-latest/package/dist/xlsx.full.min.js"></script>
+
+<script>
+const STORAGE_KEY = 'lab_bookings_v3';
+const ADMIN_KEY = 'lab_admin_v3';
+const ADMIN_PASS = 'lab2026admin';
+const COLLECTION_NAME = 'appointments';
+
+let isAdmin = sessionStorage.getItem(ADMIN_KEY) === '1';
+let currentMonth = new Date();
+let state = [];
+let cloudEnabled = false;
+let db = null;
+
+const el = (id) => document.getElementById(id);
+
+function showNotice(msg, type='ok') {
+  const n = el('notice');
+  n.textContent = msg;
+  n.className = `notice ${type}`;
+  n.style.display = 'block';
+  clearTimeout(showNotice._t);
+  showNotice._t = setTimeout(() => n.style.display = 'none', 2500);
+}
+
+function setSyncState(text) {
+  el('syncState').textContent = text;
+}
+
+function formatDateLocal(d) {
+  const y = d.getFullYear();
+  const m = String(d.getMonth() + 1).padStart(2, '0');
+  const day = String(d.getDate()).padStart(2, '0');
+  return `${y}-${m}-${day}`;
+}
+
+function parseDateSafe(s) {
+  const [y, m, d] = String(s || '').split('-').map(Number);
+  if (!y || !m || !d) return null;
+  return new Date(y, m - 1, d);
+}
+
+function addDays(dateStr, days) {
+  const d = parseDateSafe(dateStr) || new Date();
+  d.setDate(d.getDate() + days);
+  return formatDateLocal(d);
+}
+
+function normalizeBooking(r, idx = 0) {
+  return {
+    id: r.id || `local-${Date.now()}-${idx}-${Math.random().toString(36).slice(2, 8)}`,
+    name: r.name || '',
+    phone: r.phone || '',
+    org: r.org || '',
+    count: Number(r.count || 1),
+    project: r.project || '氦同位素分析',
+    start: r.start || formatDateLocal(new Date()),
+    end: r.end || r.start || formatDateLocal(new Date()),
+    createdAt: r.createdAt || new Date().toISOString()
+  };
+}
+
+function sortBookings(arr) {
+  return [...arr].sort((a, b) => (a.start || '').localeCompare(b.start || '') || (a.end || '').localeCompare(b.end || ''));
+}
+
+function loadLocal() {
+  try {
+    const raw = localStorage.getItem(STORAGE_KEY);
+    const arr = raw ? JSON.parse(raw) : [];
+    return Array.isArray(arr) ? arr.map((r, i) => normalizeBooking(r, i)) : [];
+  } catch {
+    return [];
+  }
+}
+
+function saveLocal(arr) {
+  state = sortBookings(arr.map((r, i) => normalizeBooking(r, i)));
+  localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
+  render();
+  renderCalendar();
+  return state;
+}
+
+function scheduleFromIndex(arr, startIndex = 0) {
+  const next = [...arr].map((r, i) => normalizeBooking(r, i));
+  if (!next.length) return next;
+
+  for (let i = startIndex; i < next.length; i++) {
+    const count = Math.max(1, parseInt(next[i].count || 1, 10) || 1);
+    if (i === 0) {
+      next[i].start = next[i].start || formatDateLocal(new Date());
+    } else {
+      next[i].start = addDays(next[i - 1].end, 1);
+    }
+    next[i].end = addDays(next[i].start, count - 1);
+  }
+
+  return sortBookings(next);
+}
+
+function nextDate() {
+  if (!state.length) return formatDateLocal(new Date());
+  return addDays(state[state.length - 1].end, 1);
+}
+
+function bookedSet() {
+  const booked = new Set();
+  for (const r of state) {
+    const s = parseDateSafe(r.start);
+    const e = parseDateSafe(r.end);
+    if (!s || !e) continue;
+    const d = new Date(s);
+    while (d <= e) {
+      booked.add(formatDateLocal(d));
+      d.setDate(d.getDate() + 1);
+    }
+  }
+  return booked;
+}
+
+function renderCalendar() {
+  const y = currentMonth.getFullYear();
+  const m = currentMonth.getMonth();
+  el('monthLabel').innerText = `${y}年 ${m + 1}月`;
+  const first = new Date(y, m, 1);
+  const last = new Date(y, m + 1, 0);
+  const booked = bookedSet();
+  let html = '<tr><th>日</th><th>一</th><th>二</th><th>三</th><th>四</th><th>五</th><th>六</th></tr><tr>';
+  for (let i = 0; i < first.getDay(); i++) html += '<td></td>';
+  for (let d = 1; d <= last.getDate(); d++) {
+    const date = new Date(y, m, d);
+    const key = formatDateLocal(date);
+    const bookedDay = booked.has(key);
+    html += `<td class="${bookedDay ? 'booked' : ''}">${d}</td>`;
+    if (date.getDay() === 6 && d !== last.getDate()) html += '</tr><tr>';
+  }
+  for (let i = last.getDay() + 1; i <= 6; i++) html += '<td></td>';
+  html += '</tr>';
+  el('calendarTable').innerHTML = html;
+}
+
+function changeMonth(step) {
+  currentMonth.setMonth(currentMonth.getMonth() + step);
+  renderCalendar();
+}
+
+function login() {
+  if (el('pwd').value === ADMIN_PASS) {
+    isAdmin = true;
+    sessionStorage.setItem(ADMIN_KEY, '1');
+    el('pwd').value = '';
+    render();
+    renderCalendar();
+    showNotice('管理员登录成功');
+  } else {
+    showNotice('密码错误', 'err');
+  }
+}
+
+function logout() {
+  isAdmin = false;
+  sessionStorage.removeItem(ADMIN_KEY);
+  el('pwd').value = '';
+  render();
+  renderCalendar();
+  showNotice('已退出管理员登录');
+}
+
+async function addBooking() {
+  const count = el('count').value;
+  const booking = normalizeBooking({
+    name: el('name').value.trim(),
+    phone: el('phone').value.trim(),
+    org: el('org').value.trim(),
+    count: count || 1,
+    project: el('project').value
+  });
+
+  const scheduled = scheduleFromIndex([...state, booking], state.length);
+  const last = scheduled[scheduled.length - 1];
+  booking.start = last.start;
+  booking.end = last.end;
+
+  if (cloudEnabled) {
+    try {
+      const docId = await syncAdd(booking);
+      booking.id = docId;
+    } catch (e) {
+      console.log(e);
+      showNotice('云端保存失败，已保留本地', 'err');
+      booking.id = booking.id || `local-${Date.now()}`;
+    }
+  }
+
+  saveLocal([...state, booking]);
+  ['name', 'phone', 'org', 'count'].forEach(i => el(i).value = '');
+  showNotice('预约已保存');
+}
+
+async function del(i) {
+  let arr = [...state];
+  const item = arr[i];
+  arr.splice(i, 1);
+  arr = scheduleFromIndex(arr, Math.max(0, i));
+  saveLocal(arr);
+  showNotice('记录已删除');
+
+  if (cloudEnabled && item?.id) {
+    try {
+      await syncDelete(item.id);
+    } catch (e) {
+      console.log(e);
+      showNotice('云端删除失败', 'err');
+    }
+  }
+}
+
+async function editDate(i) {
+  let arr = [...state];
+  const s = prompt('修改开始日期 YYYY-MM-DD', arr[i].start);
+  const e = prompt('修改结束日期 YYYY-MM-DD', arr[i].end);
+  if (!s || !e) return;
+
+  arr[i].start = s;
+  arr[i].end = e;
+
+  const rescheduled = scheduleFromIndex(arr, i + 1);
+  saveLocal(rescheduled);
+  showNotice('日期已更新，并已重新顺延后续预约');
+
+  if (cloudEnabled && arr[i]?.id) {
+    try {
+      const updated = rescheduled.find(x => x.id === arr[i].id) || arr[i];
+      await syncUpdate(arr[i].id, updated);
+    } catch (e2) {
+      console.log(e2);
+      showNotice('云端更新失败', 'err');
+    }
+  }
+}
+
+function render() {
+  el('mode').innerText = isAdmin ? '管理员模式' : '普通模式';
+  el('loginBtn').style.display = isAdmin ? 'none' : 'inline-block';
+  el('logoutBtn').style.display = isAdmin ? 'inline-block' : 'none';
+  el('exportTools').style.display = isAdmin ? 'flex' : 'none';
+  document.querySelectorAll('.admin').forEach(x => x.style.display = isAdmin ? 'table-cell' : 'none');
+  const rows = el('rows');
+  rows.innerHTML = '';
+  state.forEach((r, i) => {
+    const phoneCell = isAdmin ? r.phone : '<span class="hiddenPhone">仅管理员可见</span>';
+    rows.innerHTML += `<tr>
+      <td>${r.name}</td>
+      <td>${phoneCell}</td>
+      <td>${r.org}</td>
+      <td>${r.count}</td>
+      <td>${r.project}</td>
+      <td>${r.start}</td>
+      <td>${r.end}</td>
+      <td class="admin" style="display:${isAdmin ? 'table-cell' : 'none'}">
+        <button class="inline" onclick="editDate(${i})">改日期</button>
+        <button class="danger inline" onclick="del(${i})">删除</button>
+      </td>
+    </tr>`;
+  });
+}
+
+function exportCSV() {
+  const headers = ['姓名','电话','单位','样品数','分析项目','开始日期','结束日期'];
+  const rows = [headers];
+  state.forEach(r => {
+    rows.push([r.name || '', r.phone || '', r.org || '', r.count || '', r.project || '', r.start || '', r.end || '']);
+  });
+
+  const escapeCell = (v) => {
+    const s = String(v ?? '');
+    if (/[",\n]/.test(s)) return `"${s.replace(/"/g, '""')}"`;
+    return s;
+  };
+
+  const csv = '\ufeff' + rows.map(row => row.map(escapeCell).join(',')).join('\r\n');
+  const blob = new Blob([csv], { type: 'text/csv;charset=utf-8;' });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = `预约数据_${formatDateLocal(new Date())}.csv`;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  URL.revokeObjectURL(url);
+}
+
+function exportExcel() {
+  const data = state.map(r => ({
+    姓名: r.name || '',
+    电话: r.phone || '',
+    单位: r.org || '',
+    样品数: r.count || '',
+    分析项目: r.project || '',
+    开始日期: r.start || '',
+    结束日期: r.end || ''
+  }));
+
+  const ws = XLSX.utils.json_to_sheet(data);
+  const wb = XLSX.utils.book_new();
+  XLSX.utils.book_append_sheet(wb, ws, '预约数据');
+  XLSX.writeFile(wb, `预约数据_${formatDateLocal(new Date())}.xlsx`);
+}
+
+function boot() {
+  state = scheduleFromIndex(loadLocal(), 0);
+  localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
+  render();
+  renderCalendar();
+}
+
+window.boot = boot;
+window.addBooking = addBooking;
+window.del = del;
+window.editDate = editDate;
+window.login = login;
+window.logout = logout;
+window.changeMonth = changeMonth;
+window.exportCSV = exportCSV;
+window.exportExcel = exportExcel;
+</script>
+
+<script type="module">
+import { initializeApp } from "https://www.gstatic.com/firebasejs/10.12.2/firebase-app.js";
+import {
+  getFirestore,
+  collection,
+  getDocs,
+  addDoc,
+  deleteDoc,
+  doc,
+  setDoc
+} from "https://www.gstatic.com/firebasejs/10.12.2/firebase-firestore.js";
+
+const firebaseConfig = {
+  apiKey: "AIzaSyBee9bAsGq4xFc0xSeyB7it0-3bzVamvRI",
+  authDomain: "noble-gas-appointment.firebaseapp.com",
+  projectId: "noble-gas-appointment",
+  storageBucket: "noble-gas-appointment.firebasestorage.app",
+  messagingSenderId: "792663777269",
+  appId: "1:792663777269:web:cf71a6b0fcc2648d3d4abc"
+};
+
+const COLLECTION_NAME = 'appointments';
+
+function ensureUi(msg) {
+  if (typeof setSyncState === 'function') setSyncState(msg);
+}
+
+try {
+  const app = initializeApp(firebaseConfig);
+  window.db = getFirestore(app);
+  window.cloudEnabled = true;
+  ensureUi('同步状态：已连接 Firestore');
+} catch (e) {
+  window.cloudEnabled = false;
+  ensureUi('同步状态：云端未启用，仅本地使用');
+  console.log('Firestore init failed', e);
+}
+
+async function loadCloud() {
+  if (!window.cloudEnabled) return [];
+  const snap = await getDocs(collection(window.db, COLLECTION_NAME));
+  const arr = [];
+  snap.forEach(d => arr.push({ id: d.id, ...d.data() }));
+  const sorted = arr.sort((a, b) => (a.start || '').localeCompare(b.start || '') || (a.end || '').localeCompare(b.end || ''));
+  state = scheduleFromIndex(sorted, 0);
+  localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
+  render();
+  renderCalendar();
+  return state;
+}
+
+async function syncAdd(booking) {
+  if (!window.cloudEnabled) return null;
+  const { id, ...payload } = booking;
+  const ref = await addDoc(collection(window.db, COLLECTION_NAME), payload);
+  ensureUi('同步状态：已连接 Firestore');
+  return ref.id;
+}
+
+async function syncDelete(id) {
+  if (!window.cloudEnabled || !id || String(id).startsWith('local-')) return;
+  await deleteDoc(doc(window.db, COLLECTION_NAME, id));
+  ensureUi('同步状态：已连接 Firestore');
+}
+
+async function syncUpdate(id, booking) {
+  if (!window.cloudEnabled || !id || String(id).startsWith('local-')) return;
+  const { id: omit, ...payload } = booking;
+  await setDoc(doc(window.db, COLLECTION_NAME, id), payload, { merge: true });
+  ensureUi('同步状态：已连接 Firestore');
+}
+
+window.syncAdd = syncAdd;
+window.syncDelete = syncDelete;
+window.syncUpdate = syncUpdate;
+window.initCloud = async function() {
+  try {
+    await loadCloud();
+    ensureUi('同步状态：已从 Firestore 拉取数据');
+  } catch (e) {
+    console.log('cloud load failed', e);
+    ensureUi('同步状态：云端加载失败，仅本地使用');
+  }
+};
+window.loadCloud = loadCloud;
+
+if (typeof window.boot === 'function') {
+  window.boot();
+  if (typeof window.initCloud === 'function') {
+    window.initCloud();
+  }
+}
+</script>
+</body>
+</html>
